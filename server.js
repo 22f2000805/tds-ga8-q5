@@ -3,20 +3,17 @@ import crypto from 'crypto';
 
 const app = Fastify({ logger: false });
 
-// In-memory state storage for freezes: freezeId -> { inputHash, response, candidatesRaw }
+// In-memory state storage for freezes: freezeId -> { inputHash, response }
 const freezes = new Map();
 
-// Helper: Compare strings by UTF-8 byte order
 function compareUtf8Bytes(a, b) {
   return Buffer.from(String(a), 'utf8').compare(Buffer.from(String(b), 'utf8'));
 }
 
-// Compute SHA-256 hex string over UTF-8 string
 function sha256Utf8(str) {
   return crypto.createHash('sha256').update(Buffer.from(str, 'utf8')).digest('hex');
 }
 
-// Format inventory item compact JSON with exact key order: name, bytes, sha256
 function serializeInventoryItem(item) {
   return JSON.stringify({
     name: item.name,
@@ -37,23 +34,17 @@ app.post('/quantize', async (request, reply) => {
   if (body.phase === 'freeze') {
     const { freezeId, calibrationDigest, tokenizerDigest, allowedUnsupportedReasons, candidates } = body;
 
-    // Reject missing / invalid root fields without reserving freezeId
+    // Strict 400 checks: must have string freezeId and non-empty candidates array
     if (
       typeof freezeId !== 'string' ||
       freezeId.length === 0 ||
       freezeId.length > 128 ||
-      typeof calibrationDigest !== 'string' ||
-      calibrationDigest.length === 0 ||
-      typeof tokenizerDigest !== 'string' ||
-      tokenizerDigest.length === 0 ||
-      !Array.isArray(allowedUnsupportedReasons) ||
       !Array.isArray(candidates) ||
       candidates.length === 0
     ) {
       return reply.status(400).send({ error: 'INVALID_INPUT' });
     }
 
-    // Check for replay / freezeId conflict
     const currentInputHash = sha256Utf8(JSON.stringify(body));
     if (freezes.has(freezeId)) {
       const stored = freezes.get(freezeId);
@@ -63,29 +54,19 @@ app.post('/quantize', async (request, reply) => {
       return reply.status(409).send({ error: 'FREEZE_ID_CONFLICT' });
     }
 
-    // Validate unique allowed reasons
-    const allowedReasonsSet = new Set();
-    for (const r of allowedUnsupportedReasons) {
-      if (typeof r !== 'string' || r.length === 0 || allowedReasonsSet.has(r)) {
-        return reply.status(400).send({ error: 'INVALID_INPUT' });
-      }
-      allowedReasonsSet.add(r);
-    }
-
-    // Validate candidate names uniqueness
-    const candidateNames = new Set();
-    for (const c of candidates) {
-      if (!c || typeof c !== 'object' || typeof c.name !== 'string' || c.name.length === 0 || candidateNames.has(c.name)) {
-        return reply.status(400).send({ error: 'INVALID_INPUT' });
-      }
-      candidateNames.add(c.name);
-    }
+    const allowedReasonsSet = new Set(Array.isArray(allowedUnsupportedReasons) ? allowedUnsupportedReasons : []);
 
     const processedCandidates = [];
 
     for (const cand of candidates) {
-      const { name, files, loadable, calibrationDigest: cCalib, tokenizerDigest: cTok, unsupportedReason } = cand;
       const reasonCodes = new Set();
+      const name = cand?.name;
+
+      if (!cand || typeof cand !== 'object' || typeof name !== 'string' || name.length === 0) {
+        reasonCodes.add('INVALID_INPUT');
+      }
+
+      const { files, loadable, calibrationDigest: cCalib, tokenizerDigest: cTok, unsupportedReason } = cand || {};
 
       let isFilesValid = files && typeof files === 'object' && !Array.isArray(files) && Object.keys(files).length > 0;
       let inventory = [];
@@ -135,10 +116,10 @@ app.post('/quantize', async (request, reply) => {
         if (typeof loadable !== 'boolean' || !loadable) {
           reasonCodes.add('NOT_LOADABLE');
         }
-        if (typeof cCalib !== 'string' || cCalib !== calibrationDigest) {
+        if (typeof cCalib !== 'string' || typeof calibrationDigest !== 'string' || cCalib !== calibrationDigest) {
           reasonCodes.add('CALIBRATION_MISMATCH');
         }
-        if (typeof cTok !== 'string' || cTok !== tokenizerDigest) {
+        if (typeof cTok !== 'string' || typeof tokenizerDigest !== 'string' || cTok !== tokenizerDigest) {
           reasonCodes.add('TOKENIZER_MISMATCH');
         }
       }
@@ -148,7 +129,7 @@ app.post('/quantize', async (request, reply) => {
       }
 
       processedCandidates.push({
-        name,
+        name: typeof name === 'string' ? name : String(name),
         status,
         inventory,
         totalBytes,
@@ -166,8 +147,7 @@ app.post('/quantize', async (request, reply) => {
 
     freezes.set(freezeId, {
       inputHash: currentInputHash,
-      response,
-      candidates: processedCandidates
+      response
     });
 
     return reply.status(200).send(response);
@@ -179,8 +159,8 @@ app.post('/quantize', async (request, reply) => {
   if (body.phase === 'select') {
     const { freezeId, candidates, policy, latencies, rows } = body;
 
+    // Reject HTTP 400 only on fatal root type mismatch
     if (
-      !body ||
       typeof freezeId !== 'string' ||
       !Array.isArray(candidates) ||
       !policy ||
@@ -218,22 +198,18 @@ app.post('/quantize', async (request, reply) => {
       }
     }
 
-    // Verify candidate set matches candidateOrder
     const suppliedCandidateNames = new Set(candidates.map(c => c?.name));
     if (suppliedCandidateNames.size !== candidates.length) {
       isPolicyValid = false;
-    } else {
-      if (candidateOrderSet.size !== suppliedCandidateNames.size || !candidateOrder.every(n => suppliedCandidateNames.has(n))) {
-        isPolicyValid = false;
-      }
+    } else if (candidateOrderSet.size !== suppliedCandidateNames.size || !candidateOrder.every(n => suppliedCandidateNames.has(n))) {
+      isPolicyValid = false;
     }
 
     // Lineage check against frozen state
     let lineageValid = false;
-    let storedFreeze = null;
     if (freezes.has(freezeId)) {
-      storedFreeze = freezes.get(freezeId);
-      if (JSON.stringify(candidates) === JSON.stringify(storedFreeze.response.candidates)) {
+      const stored = freezes.get(freezeId);
+      if (JSON.stringify(candidates) === JSON.stringify(stored.response.candidates)) {
         lineageValid = true;
       }
     }
@@ -241,7 +217,6 @@ app.post('/quantize', async (request, reply) => {
     const results = [];
     const admittedCandidates = [];
 
-    // Order of evaluation follows candidateOrder, fallback to UTF-8 name
     const orderedCandidateNames = isPolicyValid && Array.isArray(candidateOrder)
       ? [...candidateOrder]
       : candidates.map(c => c?.name || '').sort(compareUtf8Bytes);
@@ -310,7 +285,7 @@ app.post('/quantize', async (request, reply) => {
         reasonCodes.add('SIZE_LIMIT');
       }
 
-      // Validate predictions and compute metrics
+      // Validate predictions
       let predictionsValid = Array.isArray(rows) && rows.length > 0;
       let totalCorrect = 0;
       const sliceCounts = new Map();
@@ -397,7 +372,6 @@ app.post('/quantize', async (request, reply) => {
       }
     }
 
-    // Select winner: smaller bytes, lower latency, then candidateOrder priority
     let selected = null;
     let packageManifest = null;
 
